@@ -16,16 +16,16 @@
 void print_help(const char *program) {
     std::cout
         << "Usage: " << program
-        << " [--mode pub|sub] [--topic <name>] [--duration <sec>] [--rate <Hz>] [--payload_size <bytes>] [--help]\n";
+        << " [--mode pub|sub] [--topic <name>] [--duration <sec>] [--rate <Hz>] [--payload <bytes>] [--help]\n";
 }
 
 bool parse_args(int argc, char *argv[], std::string &mode, std::string &topic_name, double &duration, double &rate,
-                std::size_t &payload_size) {
+                std::size_t &payload) {
     mode = "sub";
     topic_name = "default_topic";
     duration = 3.0;
     rate = 1.0;
-    payload_size = 20;
+    payload = 20;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -40,8 +40,8 @@ bool parse_args(int argc, char *argv[], std::string &mode, std::string &topic_na
             duration = std::stod(argv[++i]);
         } else if (arg == "--rate" && i + 1 < argc) {
             rate = std::stod(argv[++i]);
-        } else if (arg == "--payload_size" && i + 1 < argc) {
-            payload_size = static_cast<std::size_t>(std::stoul(argv[++i]));
+        } else if (arg == "--payload" && i + 1 < argc) {
+            payload = static_cast<std::size_t>(std::stoul(argv[++i]));
         } else {
             std::cerr << "Unknown arg: " << arg << "\n";
             print_help(argv[0]);
@@ -56,7 +56,7 @@ bool parse_args(int argc, char *argv[], std::string &mode, std::string &topic_na
     return true;
 }
 
-void run_publisher(rcl_node_t *node, const std::string &topic, double duration, double rate, size_t payload_size) {
+void run_publisher(rcl_node_t *node, const std::string &topic, double duration, double rate, size_t payload) {
     rcl_publisher_t publisher = rcl_get_zero_initialized_publisher();
     const rosidl_message_type_support_t *ts = ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt8MultiArray);
 
@@ -71,17 +71,18 @@ void run_publisher(rcl_node_t *node, const std::string &topic, double duration, 
     double interval_ms = 1000.0 / rate;
     size_t count = 0;
 
-    while (true) {
+    for (uint32_t i = 0;; ++i) {
         auto now = std::chrono::steady_clock::now();
         double elapsed = std::chrono::duration<double>(now - start).count();
         if (duration > 0.0 && elapsed >= duration) break;
 
         std_msgs__msg__UInt8MultiArray msg;
         std_msgs__msg__UInt8MultiArray__init(&msg);
-        msg.data.size = payload_size;
-        msg.data.capacity = payload_size;
-        msg.data.data = static_cast<uint8_t *>(malloc(payload_size));
-        memset(msg.data.data, 0xAB, payload_size);
+        msg.data.size = payload;
+        msg.data.capacity = payload;
+        msg.data.data = static_cast<uint8_t *>(malloc(payload));
+        memset(msg.data.data, 0xAB, payload);
+        memcpy(msg.data.data, &i, sizeof(uint32_t));
 
         if (rcl_publish(&publisher, &msg, nullptr) != RCL_RET_OK) {
             RCUTILS_LOG_ERROR("rcl_publish: %s", rcutils_get_error_string().str);
@@ -120,6 +121,8 @@ void run_subscriber(rcl_node_t *node, const std::string &topic, double duration)
 
     auto start = std::chrono::steady_clock::now();
 
+    uint32_t msg_idx = 0;
+    uint32_t pre_idx = -1;
     while (1) {
         if (duration > 0.0) {
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -139,7 +142,12 @@ void run_subscriber(rcl_node_t *node, const std::string &topic, double duration)
         std_msgs__msg__UInt8MultiArray__init(&msg);
         rc = rcl_take(&subscription, &msg, nullptr, nullptr);
         if (rc == RCL_RET_OK) {
-            RCUTILS_LOG_INFO("Received %zu bytes", msg.data.size);
+            memcpy(&msg_idx, msg.data.data, sizeof(uint32_t));
+            RCUTILS_LOG_INFO("Received (%d)-th msg of %zu bytes", msg_idx, msg.data.size);
+            if (msg_idx - pre_idx != 1) {
+                RCUTILS_LOG_ERROR("Message lost");
+            }
+            pre_idx = msg_idx;
         }
         std_msgs__msg__UInt8MultiArray__fini(&msg);
     }
@@ -168,8 +176,8 @@ int main(int argc, char *argv[]) {
 
     std::string mode, topic;
     double duration, rate;
-    size_t payload_size;
-    if (!parse_args(argc, argv, mode, topic, duration, rate, payload_size)) {
+    size_t payload;
+    if (!parse_args(argc, argv, mode, topic, duration, rate, payload)) {
         if (rcl_shutdown(&context) != RCL_RET_OK) {
             RCUTILS_LOG_ERROR("rcl_shutdown: %s", rcutils_get_error_string().str);
             return -1;
@@ -178,7 +186,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (mode == "pub") {
-        run_publisher(&node, topic, duration, rate, payload_size);
+        run_publisher(&node, topic, duration, rate, payload);
     } else {
         run_subscriber(&node, topic, duration);
     }
