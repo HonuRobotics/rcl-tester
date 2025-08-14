@@ -49,6 +49,13 @@ target_link_libraries(graph PUBLIC
   rcutils::rcutils
 )
 
+add_executable(dual_pubsub src/dual_pubsub.cpp)
+target_link_libraries(dual_pubsub PUBLIC
+  ${std_msgs_TARGETS}
+  rcl::rcl
+  rcutils::rcutils
+)
+
 # install(
 #   TARGETS pub
 #           sub
@@ -60,7 +67,7 @@ target_link_libraries(graph PUBLIC
 #           timer
 #   DESTINATION lib/${PROJECT_NAME})
 install(
-  TARGETS timer pubsub graph
+  TARGETS timer pubsub graph dual_pubsub
   DESTINATION lib/${PROJECT_NAME})
 
 ament_package()
