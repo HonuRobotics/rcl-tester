@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <iomanip>
 #include <string>
 #include <thread>
 #include <vector>
@@ -265,12 +266,26 @@ void run_dual_subscriber(rcl_node_t *node, const std::string &topic1, const std:
     }
 
     auto start = std::chrono::steady_clock::now();
+    auto last_rate_display = start;
     uint32_t count1 = 0, count2 = 0;
+    uint32_t count1_last_second = 0, count2_last_second = 0;
 
     while (1) {
+        auto now = std::chrono::steady_clock::now();
         if (duration > 0.0) {
-            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            double elapsed = std::chrono::duration<double>(now - start).count();
             if (elapsed >= duration) break;
+        }
+
+        auto time_since_last_display = std::chrono::duration<double>(now - last_rate_display).count();
+        if (time_since_last_display >= 1.0) {
+            double rate1 = (count1 - count1_last_second) / time_since_last_display;
+            double rate2 = (count2 - count2_last_second) / time_since_last_display;
+            std::cout << topic1 << ": " << std::fixed << std::setprecision(1) << rate1 << " Hz, " 
+                      << topic2 << ": " << rate2 << " Hz" << std::endl;
+            count1_last_second = count1;
+            count2_last_second = count2;
+            last_rate_display = now;
         }
 
         rcl_ret_t rc = rcl_wait_set_clear(&wait_set);
@@ -291,9 +306,6 @@ void run_dual_subscriber(rcl_node_t *node, const std::string &topic1, const std:
             std_msgs__msg__UInt8MultiArray__init(&msg);
             rc = rcl_take(&subscription1, &msg, nullptr, nullptr);
             if (rc == RCL_RET_OK) {
-                uint32_t msg_idx;
-                memcpy(&msg_idx, msg.data.data, sizeof(uint32_t));
-                RCUTILS_LOG_INFO("Received message %d from %s (%zu bytes)", msg_idx, topic1.c_str(), msg.data.size);
                 count1++;
             }
             std_msgs__msg__UInt8MultiArray__fini(&msg);
@@ -304,9 +316,6 @@ void run_dual_subscriber(rcl_node_t *node, const std::string &topic1, const std:
             std_msgs__msg__UInt8MultiArray__init(&msg);
             rc = rcl_take(&subscription2, &msg, nullptr, nullptr);
             if (rc == RCL_RET_OK) {
-                uint32_t msg_idx;
-                memcpy(&msg_idx, msg.data.data, sizeof(uint32_t));
-                RCUTILS_LOG_INFO("Received message %d from %s (%zu bytes)", msg_idx, topic2.c_str(), msg.data.size);
                 count2++;
             }
             std_msgs__msg__UInt8MultiArray__fini(&msg);
