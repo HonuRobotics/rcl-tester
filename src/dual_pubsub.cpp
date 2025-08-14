@@ -5,6 +5,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <mutex>
+#include <atomic>
 
 #include "rcl/rcl.h"
 #include "rcutils/cmdline_parser.h"
@@ -16,7 +18,7 @@
 void print_help(const char *program) {
     std::cout
         << "Usage: " << program
-        << " [--mode pub|sub] [--topic1 <name>] [--topic2 <name>] [--duration <sec>] [--rate1 <Hz>] [--rate2 <Hz>] [--payload1 <bytes>] [--payload2 <bytes>] [--help]\n";
+        << " [--mode pub|sub|parallel_pub] [--topic1 <name>] [--topic2 <name>] [--duration <sec>] [--rate1 <Hz>] [--rate2 <Hz>] [--payload1 <bytes>] [--payload2 <bytes>] [--help]\n";
 }
 
 bool parse_args(int argc, char *argv[], std::string &mode, std::string &topic1_name, std::string &topic2_name, 
@@ -58,7 +60,7 @@ bool parse_args(int argc, char *argv[], std::string &mode, std::string &topic1_n
         }
     }
 
-    if (mode != "pub" && mode != "sub") {
+    if (mode != "pub" && mode != "sub" && mode != "parallel_pub") {
         std::cerr << "Invalid --mode\n";
         return false;
     }
@@ -158,6 +160,81 @@ void run_dual_publisher(rcl_node_t *node, const std::string &topic1, const std::
     if (rcl_publisher_fini(&publisher2, node) != RCL_RET_OK) {
         RCUTILS_LOG_ERROR("rcl_publisher_fini publisher2: %s", rcutils_get_error_string().str);
     }
+}
+
+void publisher_thread(rcl_node_t *node, const std::string &topic_name, double duration, double rate, 
+                     size_t payload, uint8_t fill_byte, std::atomic<bool> &should_stop) {
+    rcl_publisher_t publisher = rcl_get_zero_initialized_publisher();
+    const rosidl_message_type_support_t *ts = ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt8MultiArray);
+    rcl_publisher_options_t pub_opts = rcl_publisher_get_default_options();
+    
+    rcl_ret_t rc = rcl_publisher_init(&publisher, node, ts, topic_name.c_str(), &pub_opts);
+    if (rc != RCL_RET_OK) {
+        RCUTILS_LOG_ERROR("Failed to init publisher for %s: %s", topic_name.c_str(), rcutils_get_error_string().str);
+        return;
+    }
+
+    auto start = std::chrono::steady_clock::now();
+    double interval_ms = 1000.0 / rate;
+    auto next_pub = start;
+    uint32_t msg_id = 0;
+    size_t count = 0;
+
+    while (!should_stop.load()) {
+        auto now = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(now - start).count();
+        if (duration > 0.0 && elapsed >= duration) break;
+
+        if (now >= next_pub) {
+            std_msgs__msg__UInt8MultiArray msg;
+            std_msgs__msg__UInt8MultiArray__init(&msg);
+            msg.data.size = payload;
+            msg.data.capacity = payload;
+            msg.data.data = static_cast<uint8_t *>(malloc(payload));
+            memset(msg.data.data, fill_byte, payload);
+            memcpy(msg.data.data, &msg_id, sizeof(uint32_t));
+
+            if (rcl_publish(&publisher, &msg, nullptr) == RCL_RET_OK) {
+                RCUTILS_LOG_INFO("Published message %d to %s (%zu bytes)", msg_id, topic_name.c_str(), payload);
+                count++;
+                msg_id++;
+            } else {
+                RCUTILS_LOG_ERROR("rcl_publish to %s: %s", topic_name.c_str(), rcutils_get_error_string().str);
+            }
+
+            std_msgs__msg__UInt8MultiArray__fini(&msg);
+            next_pub = now + std::chrono::milliseconds((int)interval_ms);
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    RCUTILS_LOG_INFO("Thread for %s published %zu messages (%.1f Hz, %zu bytes)", 
+                     topic_name.c_str(), count, rate, payload);
+    
+    if (rcl_publisher_fini(&publisher, node) != RCL_RET_OK) {
+        RCUTILS_LOG_ERROR("rcl_publisher_fini for %s: %s", topic_name.c_str(), rcutils_get_error_string().str);
+    }
+}
+
+void run_parallel_publisher(rcl_node_t *node, const std::string &topic1, const std::string &topic2, 
+                           double duration, double rate1, double rate2, size_t payload1, size_t payload2) {
+    std::atomic<bool> should_stop(false);
+    
+    std::thread thread1(publisher_thread, node, std::ref(topic1), duration, rate1, payload1, 0xA1, std::ref(should_stop));
+    std::thread thread2(publisher_thread, node, std::ref(topic2), duration, rate2, payload2, 0xB2, std::ref(should_stop));
+    
+    if (duration > 0.0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(duration * 1000)));
+    } else {
+        thread1.join();
+        thread2.join();
+        return;
+    }
+    
+    should_stop.store(true);
+    thread1.join();
+    thread2.join();
 }
 
 void run_dual_subscriber(rcl_node_t *node, const std::string &topic1, const std::string &topic2, double duration) {
@@ -274,6 +351,8 @@ int main(int argc, char *argv[]) {
 
     if (mode == "pub") {
         run_dual_publisher(&node, topic1, topic2, duration, rate1, rate2, payload1, payload2);
+    } else if (mode == "parallel_pub") {
+        run_parallel_publisher(&node, topic1, topic2, duration, rate1, rate2, payload1, payload2);
     } else {
         run_dual_subscriber(&node, topic1, topic2, duration);
     }
