@@ -1,0 +1,6 @@
+# Request
+uint8[] data
+---
+# Response
+uint8[] data
+bool success

@@ -1,18 +1,13 @@
 <?xml version="1.0"?>
 <package format="3">
-  <name>rcl_minimal_test</name>
-  <version>0.0.1</version>
-  <description>Minimal package for testing rcl</description>
+  <name>rcl_tester</name>
+  <version>0.1.0</version>
+  <description>RCL and RCLCPP testing suite with minimal examples</description>
 
   <maintainer email="yyyuanowo@gmail.com">Yuyuan Yuan</maintainer>
   <license>Apache-2.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
-  <depend>rcl</depend>
-  <depend>rcutils</depend>
-  <depend>std_msgs</depend>
-  <depend>rosidl_default_generators</depend>
-  <depend>example_interfaces</depend>
 
   <export>
     <build_type>ament_cmake</build_type>
