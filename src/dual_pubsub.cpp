@@ -3,6 +3,7 @@
 #include <cstring>
 #include <iostream>
 #include <iomanip>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,11 +23,11 @@ void print_help(const char *program) {
         << " [--mode pub|sub|parallel_pub] [--topic1 <name>] [--topic2 <name>] [--duration <sec>] [--rate1 <Hz>] [--rate2 <Hz>] [--payload1 <bytes>] [--payload2 <bytes>] [--help]\n";
 }
 
-bool parse_args(int argc, char *argv[], std::string &mode, std::string &topic1_name, std::string &topic2_name, 
+bool parse_args(int argc, char *argv[], std::string &mode, std::string &topic1_name, std::string &topic2_name,
                 double &duration, double &rate1, double &rate2, std::size_t &payload1, std::size_t &payload2) {
     mode = "sub";
-    topic1_name = "topic_a";
-    topic2_name = "topic_b";
+    topic1_name = "topic_1";
+    topic2_name = "topic_2";
     duration = 3.0;
     rate1 = 1.0;
     rate2 = 2.0;
@@ -68,35 +69,108 @@ bool parse_args(int argc, char *argv[], std::string &mode, std::string &topic1_n
     return true;
 }
 
-void run_dual_publisher(rcl_node_t *node, const std::string &topic1, const std::string &topic2, 
+std_msgs__msg__UInt8MultiArray create_message(size_t payload, uint8_t fill_byte, uint32_t msg_id) {
+    static thread_local std::vector<uint8_t> base_payload1, base_payload2;
+    static thread_local size_t last_payload1_size = 0, last_payload2_size = 0;
+    static thread_local uint8_t last_fill_byte1 = 0, last_fill_byte2 = 0;
+    
+    std::vector<uint8_t>* current_base;
+    size_t* last_size;
+    uint8_t* last_fill;
+    
+    // Use different base payloads for different fill bytes to avoid conflicts
+    if (fill_byte == 0xA1) {
+        current_base = &base_payload1;
+        last_size = &last_payload1_size;
+        last_fill = &last_fill_byte1;
+    } else {
+        current_base = &base_payload2;
+        last_size = &last_payload2_size;
+        last_fill = &last_fill_byte2;
+    }
+    
+    // Only recreate base payload if size or fill byte changed
+    if (*last_size != payload || *last_fill != fill_byte) {
+        current_base->resize(payload);
+        std::fill(current_base->begin(), current_base->end(), fill_byte);
+        *last_size = payload;
+        *last_fill = fill_byte;
+    }
+    
+    std_msgs__msg__UInt8MultiArray msg;
+    std_msgs__msg__UInt8MultiArray__init(&msg);
+    msg.data.size = payload;
+    msg.data.capacity = payload;
+    msg.data.data = static_cast<uint8_t *>(malloc(payload));
+    
+    // Copy the base payload
+    memcpy(msg.data.data, current_base->data(), payload);
+    
+    // Update only the msg_id and timestamp
+    memcpy(msg.data.data, &msg_id, sizeof(uint32_t));
+    
+    auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (payload >= sizeof(uint32_t) + sizeof(int64_t)) {
+        memcpy(msg.data.data + sizeof(uint32_t), &timestamp, sizeof(int64_t));
+    }
+    
+    return msg;
+}
+
+bool publish_message(rcl_publisher_t *publisher, std_msgs__msg__UInt8MultiArray *msg, const std::string &topic_name) {
+    if (rcl_publish(publisher, msg, nullptr) == RCL_RET_OK) {
+        return true;
+    } else {
+        RCUTILS_LOG_ERROR("rcl_publish to %s: %s", topic_name.c_str(), rcutils_get_error_string().str);
+        return false;
+    }
+}
+
+std::string format_bytes(size_t bytes) {
+    if (bytes >= 1024 * 1024 * 1024) {
+        return std::to_string(bytes / (1024 * 1024 * 1024)) + " GB";
+    } else if (bytes >= 1024 * 1024) {
+        return std::to_string(bytes / (1024 * 1024)) + " MB";
+    } else if (bytes >= 1024) {
+        return std::to_string(bytes / 1024) + " KB";
+    } else {
+        return std::to_string(bytes) + " B";
+    }
+}
+
+void run_dual_publisher(rcl_node_t *node, const std::string &topic1, const std::string &topic2,
                         double duration, double rate1, double rate2, size_t payload1, size_t payload2) {
     rcl_publisher_t publisher1 = rcl_get_zero_initialized_publisher();
     rcl_publisher_t publisher2 = rcl_get_zero_initialized_publisher();
     const rosidl_message_type_support_t *ts = ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt8MultiArray);
 
     rcl_publisher_options_t pub_opts = rcl_publisher_get_default_options();
-    
+
     rcl_ret_t rc1 = rcl_publisher_init(&publisher1, node, ts, topic1.c_str(), &pub_opts);
     if (rc1 != RCL_RET_OK) {
         RCUTILS_LOG_ERROR("Failed to init publisher1: %s", rcutils_get_error_string().str);
         return;
     }
-    
+
     rcl_ret_t rc2 = rcl_publisher_init(&publisher2, node, ts, topic2.c_str(), &pub_opts);
     if (rc2 != RCL_RET_OK) {
         RCUTILS_LOG_ERROR("Failed to init publisher2: %s", rcutils_get_error_string().str);
-        rcl_publisher_fini(&publisher1, node);
+        if (rcl_publisher_fini(&publisher1, node) != RCL_RET_OK) {
+            RCUTILS_LOG_ERROR("rcl_publisher_fini publisher1: %s", rcutils_get_error_string().str);
+        }
         return;
     }
 
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point next_pub1 = start;
     std::chrono::steady_clock::time_point next_pub2 = start;
-    
+    std::chrono::steady_clock::time_point last_status = start;
+
     double interval1_ms = 1000.0 / rate1;
     double interval2_ms = 1000.0 / rate2;
-    
+
     size_t count1 = 0, count2 = 0;
+    size_t count1_last_status = 0, count2_last_status = 0;
     uint32_t msg_id1 = 0, msg_id2 = 0;
 
     while (true) {
@@ -104,47 +178,38 @@ void run_dual_publisher(rcl_node_t *node, const std::string &topic1, const std::
         double elapsed = std::chrono::duration<double>(now - start).count();
         if (duration > 0.0 && elapsed >= duration) break;
 
+        // Print status every 1 second
+        auto time_since_status = std::chrono::duration<double>(now - last_status).count();
+        if (time_since_status >= 1.0) {
+            double current_rate1 = (count1 - count1_last_status) / time_since_status;
+            double current_rate2 = (count2 - count2_last_status) / time_since_status;
+            RCUTILS_LOG_INFO("Publishing: %s %zu msgs (%.1f Hz), %s %zu msgs (%.1f Hz)", 
+                           topic1.c_str(), count1, current_rate1,
+                           topic2.c_str(), count2, current_rate2);
+            count1_last_status = count1;
+            count2_last_status = count2;
+            last_status = now;
+        }
+
         bool should_pub1 = now >= next_pub1;
         bool should_pub2 = now >= next_pub2;
 
         if (should_pub1) {
-            std_msgs__msg__UInt8MultiArray msg;
-            std_msgs__msg__UInt8MultiArray__init(&msg);
-            msg.data.size = payload1;
-            msg.data.capacity = payload1;
-            msg.data.data = static_cast<uint8_t *>(malloc(payload1));
-            memset(msg.data.data, 0xA1, payload1);
-            memcpy(msg.data.data, &msg_id1, sizeof(uint32_t));
-
-            if (rcl_publish(&publisher1, &msg, nullptr) == RCL_RET_OK) {
-                RCUTILS_LOG_INFO("Published message %d to %s (%zu bytes)", msg_id1, topic1.c_str(), payload1);
+            auto msg = create_message(payload1, 0xA1, msg_id1);
+            if (publish_message(&publisher1, &msg, topic1)) {
                 count1++;
                 msg_id1++;
-            } else {
-                RCUTILS_LOG_ERROR("rcl_publish to %s: %s", topic1.c_str(), rcutils_get_error_string().str);
             }
-
             std_msgs__msg__UInt8MultiArray__fini(&msg);
             next_pub1 = now + std::chrono::milliseconds((int)interval1_ms);
         }
 
         if (should_pub2) {
-            std_msgs__msg__UInt8MultiArray msg;
-            std_msgs__msg__UInt8MultiArray__init(&msg);
-            msg.data.size = payload2;
-            msg.data.capacity = payload2;
-            msg.data.data = static_cast<uint8_t *>(malloc(payload2));
-            memset(msg.data.data, 0xB2, payload2);
-            memcpy(msg.data.data, &msg_id2, sizeof(uint32_t));
-
-            if (rcl_publish(&publisher2, &msg, nullptr) == RCL_RET_OK) {
-                RCUTILS_LOG_INFO("Published message %d to %s (%zu bytes)", msg_id2, topic2.c_str(), payload2);
+            auto msg = create_message(payload2, 0xB2, msg_id2);
+            if (publish_message(&publisher2, &msg, topic2)) {
                 count2++;
                 msg_id2++;
-            } else {
-                RCUTILS_LOG_ERROR("rcl_publish to %s: %s", topic2.c_str(), rcutils_get_error_string().str);
             }
-
             std_msgs__msg__UInt8MultiArray__fini(&msg);
             next_pub2 = now + std::chrono::milliseconds((int)interval2_ms);
         }
@@ -152,9 +217,9 @@ void run_dual_publisher(rcl_node_t *node, const std::string &topic1, const std::
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    RCUTILS_LOG_INFO("Published %zu messages to %s (%.1f Hz, %zu bytes) and %zu messages to %s (%.1f Hz, %zu bytes)", 
+    RCUTILS_LOG_INFO("Published %zu messages to %s (%.1f Hz, %zu bytes) and %zu messages to %s (%.1f Hz, %zu bytes)",
                      count1, topic1.c_str(), rate1, payload1, count2, topic2.c_str(), rate2, payload2);
-    
+
     if (rcl_publisher_fini(&publisher1, node) != RCL_RET_OK) {
         RCUTILS_LOG_ERROR("rcl_publisher_fini publisher1: %s", rcutils_get_error_string().str);
     }
@@ -163,12 +228,12 @@ void run_dual_publisher(rcl_node_t *node, const std::string &topic1, const std::
     }
 }
 
-void publisher_thread(rcl_node_t *node, const std::string &topic_name, double duration, double rate, 
+void publisher_thread(rcl_node_t *node, const std::string &topic_name, double duration, double rate,
                      size_t payload, uint8_t fill_byte, std::atomic<bool> &should_stop) {
     rcl_publisher_t publisher = rcl_get_zero_initialized_publisher();
     const rosidl_message_type_support_t *ts = ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt8MultiArray);
     rcl_publisher_options_t pub_opts = rcl_publisher_get_default_options();
-    
+
     rcl_ret_t rc = rcl_publisher_init(&publisher, node, ts, topic_name.c_str(), &pub_opts);
     if (rc != RCL_RET_OK) {
         RCUTILS_LOG_ERROR("Failed to init publisher for %s: %s", topic_name.c_str(), rcutils_get_error_string().str);
@@ -178,31 +243,32 @@ void publisher_thread(rcl_node_t *node, const std::string &topic_name, double du
     auto start = std::chrono::steady_clock::now();
     double interval_ms = 1000.0 / rate;
     auto next_pub = start;
+    auto last_status = start;
     uint32_t msg_id = 0;
     size_t count = 0;
+    size_t count_last_status = 0;
 
     while (!should_stop.load()) {
         auto now = std::chrono::steady_clock::now();
         double elapsed = std::chrono::duration<double>(now - start).count();
         if (duration > 0.0 && elapsed >= duration) break;
 
-        if (now >= next_pub) {
-            std_msgs__msg__UInt8MultiArray msg;
-            std_msgs__msg__UInt8MultiArray__init(&msg);
-            msg.data.size = payload;
-            msg.data.capacity = payload;
-            msg.data.data = static_cast<uint8_t *>(malloc(payload));
-            memset(msg.data.data, fill_byte, payload);
-            memcpy(msg.data.data, &msg_id, sizeof(uint32_t));
+        // Print status every 1 second
+        auto time_since_status = std::chrono::duration<double>(now - last_status).count();
+        if (time_since_status >= 1.0) {
+            double current_rate = (count - count_last_status) / time_since_status;
+            RCUTILS_LOG_INFO("Publishing %s: %zu msgs (%.1f Hz)", 
+                           topic_name.c_str(), count, current_rate);
+            count_last_status = count;
+            last_status = now;
+        }
 
-            if (rcl_publish(&publisher, &msg, nullptr) == RCL_RET_OK) {
-                RCUTILS_LOG_INFO("Published message %d to %s (%zu bytes)", msg_id, topic_name.c_str(), payload);
+        if (now >= next_pub) {
+            auto msg = create_message(payload, fill_byte, msg_id);
+            if (publish_message(&publisher, &msg, topic_name)) {
                 count++;
                 msg_id++;
-            } else {
-                RCUTILS_LOG_ERROR("rcl_publish to %s: %s", topic_name.c_str(), rcutils_get_error_string().str);
             }
-
             std_msgs__msg__UInt8MultiArray__fini(&msg);
             next_pub = now + std::chrono::milliseconds((int)interval_ms);
         }
@@ -210,21 +276,21 @@ void publisher_thread(rcl_node_t *node, const std::string &topic_name, double du
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    RCUTILS_LOG_INFO("Thread for %s published %zu messages (%.1f Hz, %zu bytes)", 
+    RCUTILS_LOG_INFO("Thread for %s published %zu messages (%.1f Hz, %zu bytes)",
                      topic_name.c_str(), count, rate, payload);
-    
+
     if (rcl_publisher_fini(&publisher, node) != RCL_RET_OK) {
         RCUTILS_LOG_ERROR("rcl_publisher_fini for %s: %s", topic_name.c_str(), rcutils_get_error_string().str);
     }
 }
 
-void run_parallel_publisher(rcl_node_t *node, const std::string &topic1, const std::string &topic2, 
+void run_parallel_publisher(rcl_node_t *node, const std::string &topic1, const std::string &topic2,
                            double duration, double rate1, double rate2, size_t payload1, size_t payload2) {
     std::atomic<bool> should_stop(false);
-    
+
     std::thread thread1(publisher_thread, node, std::ref(topic1), duration, rate1, payload1, 0xA1, std::ref(should_stop));
     std::thread thread2(publisher_thread, node, std::ref(topic2), duration, rate2, payload2, 0xB2, std::ref(should_stop));
-    
+
     if (duration > 0.0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(duration * 1000)));
     } else {
@@ -232,7 +298,7 @@ void run_parallel_publisher(rcl_node_t *node, const std::string &topic1, const s
         thread2.join();
         return;
     }
-    
+
     should_stop.store(true);
     thread1.join();
     thread2.join();
@@ -253,15 +319,21 @@ void run_dual_subscriber(rcl_node_t *node, const std::string &topic1, const std:
     rcl_ret_t rc2 = rcl_subscription_init(&subscription2, node, ts, topic2.c_str(), &sub_opts);
     if (rc2 != RCL_RET_OK) {
         RCUTILS_LOG_ERROR("Failed to init subscription2: %s", rcutils_get_error_string().str);
-        rcl_subscription_fini(&subscription1, node);
+        if (rcl_subscription_fini(&subscription1, node) != RCL_RET_OK) {
+            RCUTILS_LOG_ERROR("rcl_subscription_fini subscription1: %s", rcutils_get_error_string().str);
+        }
         return;
     }
 
     rcl_wait_set_t wait_set = rcl_get_zero_initialized_wait_set();
     if (rcl_wait_set_init(&wait_set, 2, 0, 0, 0, 0, 0, node->context, rcl_get_default_allocator()) != RCL_RET_OK) {
         RCUTILS_LOG_ERROR("rcl_wait_set_init: %s", rcutils_get_error_string().str);
-        rcl_subscription_fini(&subscription1, node);
-        rcl_subscription_fini(&subscription2, node);
+        if (rcl_subscription_fini(&subscription1, node) != RCL_RET_OK) {
+            RCUTILS_LOG_ERROR("rcl_subscription_fini subscription1: %s", rcutils_get_error_string().str);
+        }
+        if (rcl_subscription_fini(&subscription2, node) != RCL_RET_OK) {
+            RCUTILS_LOG_ERROR("rcl_subscription_fini subscription2: %s", rcutils_get_error_string().str);
+        }
         return;
     }
 
@@ -269,6 +341,11 @@ void run_dual_subscriber(rcl_node_t *node, const std::string &topic1, const std:
     auto last_rate_display = start;
     uint32_t count1 = 0, count2 = 0;
     uint32_t count1_last_second = 0, count2_last_second = 0;
+    double latency_sum1 = 0.0, latency_sum2 = 0.0;
+    uint32_t latency_count1 = 0, latency_count2 = 0;
+    double latency_sum1_last_second = 0.0, latency_sum2_last_second = 0.0;
+    uint32_t latency_count1_last_second = 0, latency_count2_last_second = 0;
+    size_t payload_size1 = 0, payload_size2 = 0;
 
     while (1) {
         auto now = std::chrono::steady_clock::now();
@@ -281,10 +358,30 @@ void run_dual_subscriber(rcl_node_t *node, const std::string &topic1, const std:
         if (time_since_last_display >= 1.0) {
             double rate1 = (count1 - count1_last_second) / time_since_last_display;
             double rate2 = (count2 - count2_last_second) / time_since_last_display;
-            std::cout << topic1 << ": " << std::fixed << std::setprecision(1) << rate1 << " Hz, " 
-                      << topic2 << ": " << rate2 << " Hz" << std::endl;
+            
+            double avg_latency1 = std::numeric_limits<double>::quiet_NaN();
+            double avg_latency2 = std::numeric_limits<double>::quiet_NaN();
+            uint32_t msgs_with_latency1 = latency_count1 - latency_count1_last_second;
+            uint32_t msgs_with_latency2 = latency_count2 - latency_count2_last_second;
+            
+            if (msgs_with_latency1 > 0) {
+                avg_latency1 = (latency_sum1 - latency_sum1_last_second) / msgs_with_latency1;
+            }
+            if (msgs_with_latency2 > 0) {
+                avg_latency2 = (latency_sum2 - latency_sum2_last_second) / msgs_with_latency2;
+            }
+            
+            std::cout << topic1 << ": " << format_bytes(payload_size1) << ", " << std::fixed << std::setprecision(1) << rate1 << " Hz, "
+                      << std::setprecision(2) << avg_latency1 << " ms, "
+                      << topic2 << ": " << format_bytes(payload_size2) << ", " << std::setprecision(1) << rate2 << " Hz, "
+                      << std::setprecision(2) << avg_latency2 << " ms" << std::endl;
+            
             count1_last_second = count1;
             count2_last_second = count2;
+            latency_sum1_last_second = latency_sum1;
+            latency_sum2_last_second = latency_sum2;
+            latency_count1_last_second = latency_count1;
+            latency_count2_last_second = latency_count2;
             last_rate_display = now;
         }
 
@@ -307,6 +404,16 @@ void run_dual_subscriber(rcl_node_t *node, const std::string &topic1, const std:
             rc = rcl_take(&subscription1, &msg, nullptr, nullptr);
             if (rc == RCL_RET_OK) {
                 count1++;
+                payload_size1 = msg.data.size;
+                
+                if (msg.data.size >= sizeof(uint32_t) + sizeof(int64_t)) {
+                    int64_t send_timestamp;
+                    memcpy(&send_timestamp, msg.data.data + sizeof(uint32_t), sizeof(int64_t));
+                    auto recv_timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+                    double latency_ms = (recv_timestamp - send_timestamp) / 1e6;
+                    latency_sum1 += latency_ms;
+                    latency_count1++;
+                }
             }
             std_msgs__msg__UInt8MultiArray__fini(&msg);
         }
@@ -317,12 +424,22 @@ void run_dual_subscriber(rcl_node_t *node, const std::string &topic1, const std:
             rc = rcl_take(&subscription2, &msg, nullptr, nullptr);
             if (rc == RCL_RET_OK) {
                 count2++;
+                payload_size2 = msg.data.size;
+                
+                if (msg.data.size >= sizeof(uint32_t) + sizeof(int64_t)) {
+                    int64_t send_timestamp;
+                    memcpy(&send_timestamp, msg.data.data + sizeof(uint32_t), sizeof(int64_t));
+                    auto recv_timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+                    double latency_ms = (recv_timestamp - send_timestamp) / 1e6;
+                    latency_sum2 += latency_ms;
+                    latency_count2++;
+                }
             }
             std_msgs__msg__UInt8MultiArray__fini(&msg);
         }
     }
 
-    RCUTILS_LOG_INFO("Received %d messages from %s and %d messages from %s", 
+    RCUTILS_LOG_INFO("Received %d messages from %s and %d messages from %s",
                      count1, topic1.c_str(), count2, topic2.c_str());
 
     if (rcl_wait_set_fini(&wait_set) != RCL_RET_OK) {
