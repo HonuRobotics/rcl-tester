@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.18)
 project(rcl_tester_rcl)
 
 find_package(ament_cmake REQUIRED)
@@ -35,8 +35,8 @@ target_link_libraries(timer PUBLIC
   rcutils::rcutils
 )
 
-add_executable(rcl_pubsub src/pubsub.cpp)
-target_link_libraries(rcl_pubsub PUBLIC
+add_executable(pubsub src/pubsub.cpp)
+target_link_libraries(pubsub PUBLIC
   ${std_msgs_TARGETS}
   rcl::rcl
   rcutils::rcutils
@@ -56,6 +56,13 @@ target_link_libraries(dual_pubsub PUBLIC
   rcutils::rcutils
 )
 
+add_executable(pingpong src/pingpong.cpp)
+target_link_libraries(pingpong PUBLIC
+  ${std_msgs_TARGETS}
+  rcl::rcl
+  rcutils::rcutils
+)
+
 # install(
 #   TARGETS pub
 #           sub
@@ -67,7 +74,7 @@ target_link_libraries(dual_pubsub PUBLIC
 #           timer
 #   DESTINATION lib/${PROJECT_NAME})
 install(
-  TARGETS timer rcl_pubsub graph dual_pubsub
+  TARGETS timer pubsub graph dual_pubsub pingpong
   DESTINATION lib/${PROJECT_NAME})
 
 ament_package()
