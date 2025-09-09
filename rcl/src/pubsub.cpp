@@ -14,18 +14,17 @@
 #include "std_msgs/msg/u_int8_multi_array.h"
 
 void print_help(const char *program) {
-    std::cout
-        << "Usage: " << program
-        << " [--mode pub|sub] [--topic <name>] [--duration <sec>] [--rate <Hz>] [--payload <bytes>] [--help]\n";
+    std::cout << "Usage: " << program
+              << " [--mode pub|sub] [--topic <name>] [--duration <sec>] [--rate <Hz>] [--payload <bytes>] [--help]\n";
 }
 
 bool parse_args(int argc, char *argv[], std::string &mode, std::string &topic_name, double &duration, double &rate,
                 std::size_t &payload) {
     mode = "sub";
     topic_name = "default_topic";
-    duration = 3.0;
+    duration = 0.0;
     rate = 1.0;
-    payload = 20;
+    payload = 64;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -92,9 +91,9 @@ void run_publisher(rcl_node_t *node, const std::string &topic, double duration, 
         std_msgs__msg__UInt8MultiArray__fini(&msg);
         std::this_thread::sleep_for(std::chrono::milliseconds((int)interval_ms));
         count++;
+        RCUTILS_LOG_INFO("Published %zu messages", count);
     }
 
-    RCUTILS_LOG_INFO("Published %zu messages", count);
     if (rcl_publisher_fini(&publisher, node) != RCL_RET_OK) {
         RCUTILS_LOG_ERROR("rcl_publisher_fini: %s", rcutils_get_error_string().str);
         return;
@@ -116,7 +115,6 @@ void run_subscriber(rcl_node_t *node, const std::string &topic, double duration)
     if (rcl_wait_set_init(&wait_set, 1, 0, 0, 0, 0, 0, node->context, rcl_get_default_allocator()) != RCL_RET_OK) {
         RCUTILS_LOG_ERROR("rcl_wait_set_init: %s", rcutils_get_error_string().str);
         return;
-
     }
 
     auto start = std::chrono::steady_clock::now();
