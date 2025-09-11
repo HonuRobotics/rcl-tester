@@ -18,6 +18,9 @@ target_link_libraries(rclcpp_ping rclcpp::rclcpp ${std_msgs_TARGETS})
 add_executable(rclcpp_pong src/pong.cpp)
 target_link_libraries(rclcpp_pong rclcpp::rclcpp ${std_msgs_TARGETS})
 
+add_executable(rclcpp_pingpong src/pingpong.cpp)
+target_link_libraries(rclcpp_pingpong rclcpp::rclcpp ${std_msgs_TARGETS})
+
 add_executable(rclcpp_pubsub src/pubsub.cpp)
 target_link_libraries(rclcpp_pubsub rclcpp::rclcpp ${std_msgs_TARGETS})
 
@@ -59,6 +62,6 @@ install(TARGETS huge_payload_server huge_payload_client
 # Install service file
 install(DIRECTORY srv DESTINATION share/${PROJECT_NAME})
 
-install(TARGETS rclcpp_pub rclcpp_sub rclcpp_ping rclcpp_pong rclcpp_pubsub DESTINATION lib/${PROJECT_NAME})
+install(TARGETS rclcpp_pub rclcpp_sub rclcpp_ping rclcpp_pong rclcpp_pingpong rclcpp_pubsub DESTINATION lib/${PROJECT_NAME})
 
 ament_package()
